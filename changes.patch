@@ -1,0 +1,337 @@
+diff --git a/src/components/middle/MessageSelectToolbar.scss b/src/components/middle/MessageSelectToolbar.scss
+index 1a31f1b..acec797 100644
+--- a/src/components/middle/MessageSelectToolbar.scss
++++ b/src/components/middle/MessageSelectToolbar.scss
+@@ -130,6 +130,14 @@
+       font-size: var(--composer-icon-size);
+     }
+ 
++    &.selection-poll {
++      color: var(--color-primary);
++
++      &:focus-visible {
++        background: var(--color-interactive-element-active);
++      }
++    }
++
+     &.destructive {
+       color: var(--color-error);
+     }
+diff --git a/src/components/middle/MessageSelectToolbar.tsx b/src/components/middle/MessageSelectToolbar.tsx
+index 7a5d4d7..b1211c6 100644
+--- a/src/components/middle/MessageSelectToolbar.tsx
++++ b/src/components/middle/MessageSelectToolbar.tsx
+@@ -1,5 +1,5 @@
+ import { memo, useEffect, useState } from '../../lib/teact/teact';
+-import { getActions, withGlobal } from '../../global';
++import { getActions, getGlobal, withGlobal } from '../../global';
+ 
+ import type { ApiChat } from '../../api/types';
+ import type { TabState } from '../../global/types';
+@@ -16,6 +16,7 @@ import {
+   selectSelectedMessagesCount,
+   selectTabState,
+ } from '../../global/selectors';
++import { selectPollSelection } from '../../global/selectors/pollSelection';
+ import { selectSharedSettings } from '../../global/selectors/sharedState';
+ import buildClassName from '../../util/buildClassName';
+ import captureKeyboardListeners from '../../util/captureKeyboardListeners';
+@@ -49,6 +50,7 @@ type StateProps = {
+   canReportMessages?: boolean;
+   canDownloadMessages?: boolean;
+   canForwardMessages?: boolean;
++  canCreatePoll: boolean;
+   hasProtectedMessage?: boolean;
+   isAnyModalOpen?: boolean;
+   selectedMessageIds?: number[];
+@@ -68,6 +70,7 @@ const MessageSelectToolbar = ({
+   canReportMessages,
+   canDownloadMessages,
+   canForwardMessages,
++  canCreatePoll,
+   hasProtectedMessage,
+   isAnyModalOpen,
+   selectedMessageIds,
+@@ -76,6 +79,7 @@ const MessageSelectToolbar = ({
+   hasIpRevealingMedia,
+ }: OwnProps & StateProps) => {
+   const {
++    openPollModal,
+     exitMessageSelectMode,
+     openForwardMenuForSelectedMessages,
+     downloadSelectedMessages,
+@@ -167,6 +171,13 @@ const MessageSelectToolbar = ({
+     ? formattedMessagesCount
+     : lang('ReportChatMessagesRequired');
+ 
++  const handleCreatePoll = useLastCallback(() => {
++    const selection = selectPollSelection(getGlobal());
++    if (!selection) return;
++    openPollModal(selection);
++    exitMessageSelectMode();
++  });
++
+   const openMessageReport = useLastCallback(() => {
+     if (!selectedMessageIds || !chat) return;
+     reportMessages({
+@@ -253,6 +264,17 @@ const MessageSelectToolbar = ({
+ 
+               {Boolean(rendering.selectedMessagesCount) && (
+                 <div className="MessageSelectToolbar-actions">
++                  {canCreatePoll && (
++                    <button
++                      type="button"
++                      className="item selection-poll"
++                      title={lang('NewPoll')}
++                      aria-label={lang('NewPoll')}
++                      onClick={handleCreatePoll}
++                    >
++                      <Icon name="poll" />
++                    </button>
++                  )}
+                   {rendering.canReportMessages && (
+                     renderButton('flag', lang('ConversationReportMessages'), openMessageReport)
+                   )}
+@@ -319,6 +341,7 @@ export default memo(withGlobal<OwnProps>(
+       canReportMessages: canReport,
+       canDownloadMessages: canDownload,
+       canForwardMessages: canForward,
++      canCreatePoll: Boolean(selectPollSelection(global)),
+       selectedMessageIds,
+       reportContext,
+       hasProtectedMessage,
+diff --git a/src/components/modals/poll/PollModal.module.scss b/src/components/modals/poll/PollModal.module.scss
+index 6d6f6de..01724cf 100644
+--- a/src/components/modals/poll/PollModal.module.scss
++++ b/src/components/modals/poll/PollModal.module.scss
+@@ -116,3 +116,20 @@
+   position: absolute;
+   inset: 0;
+ }
++
++@media (prefers-reduced-motion: no-preference) {
++  .fromSelection {
++    animation: revealOption 0.22s ease-out backwards;
++
++    @for $i from 2 through 5 {
++      &:nth-child(#{$i}) { animation-delay: ($i - 1) * 40ms; }
++    }
++  }
++
++  @keyframes revealOption {
++    from {
++      transform: translateY(0.5rem);
++      opacity: 0;
++    }
++  }
++}
+diff --git a/src/components/modals/poll/PollModal.tsx b/src/components/modals/poll/PollModal.tsx
+index 739ffc7..8add93b 100644
+--- a/src/components/modals/poll/PollModal.tsx
++++ b/src/components/modals/poll/PollModal.tsx
+@@ -20,6 +20,7 @@ import { requestMeasure } from '../../../lib/fasterdom/fasterdom';
+ import { isChatChannel } from '../../../global/helpers';
+ import { getChatNotifySettings } from '../../../global/helpers/notifications';
+ import { getPeerTitle } from '../../../global/helpers/peers';
++import { POLL_OPTION_LENGTH } from '../../../global/helpers/pollSelection';
+ import {
+   selectChat,
+   selectNotifyDefaults,
+@@ -78,7 +79,6 @@ import Switch from '@gili/primitives/Switch';
+ import styles from './PollModal.module.scss';
+ 
+ const PAYMENT_DIALOG_KEY = 'poll';
+-const MAX_OPTION_LENGTH = 100;
+ const MAX_QUESTION_LENGTH = 255;
+ const MAX_SOLUTION_LENGTH = 200;
+ // As in tdesktop, which allows inline code in the explanation on top of the basic styles
+@@ -188,7 +188,13 @@ const PollModal = ({
+ 
+   const [question, setQuestion] = useState<ApiFormattedText | undefined>();
+   const [description, setDescription] = useState<ApiFormattedText | undefined>();
+-  const [options, setOptions] = useState<PollOption[]>(() => [createPollOption()]);
++  const [options, setOptions] = useState<PollOption[]>(() => (
++    modal.initialAnswers?.length
++      ? normalizeOptions(
++        modal.initialAnswers.map((text) => ({ ...createPollOption(), value: { text } })), pollMaxAnswers,
++      )
++      : [createPollOption()]
++  ));
+   const [isPublic, setIsPublic] = useState(true);
+   const [isMultipleAnswers, setIsMultipleAnswers] = useState(true);
+   const [isQuizMode, setIsQuizMode] = useState(Boolean(modal.isQuiz));
+@@ -676,7 +682,9 @@ const PollModal = ({
+               <div
+                 key={option.id}
+                 ref={rowProps?.ref}
+-                className={styles.optionRowFrame}
++                className={buildClassName(
++                  styles.optionRowFrame, modal.initialAnswers && isFilledOption && styles.fromSelection,
++                )}
+                 style={placeholderStyle}
+               >
+                 <div
+@@ -734,7 +742,7 @@ const PollModal = ({
+                     placeholder={isAddOptionRow ? lang('CreatePollAddOption') : lang('OptionHint')}
+                     value={option.value}
+                     allowedFormats={CUSTOM_EMOJI_FORMATS}
+-                    maxLength={MAX_OPTION_LENGTH}
++                    maxLength={POLL_OPTION_LENGTH}
+                     withEmojiPicker
+                     error={shouldShowOptionError ? lang('PollsChooseAnswers') : undefined}
+                     onChange={(value) => updateOption(option.id, value)}
+diff --git a/src/global/actions/ui/messages.ts b/src/global/actions/ui/messages.ts
+index ae2c8ea..5f725b9 100644
+--- a/src/global/actions/ui/messages.ts
++++ b/src/global/actions/ui/messages.ts
+@@ -920,6 +920,7 @@ addActionHandler('exitMessageSelectMode', (global, actions, payload): ActionRetu
+ 
+ addActionHandler('openPollModal', (global, actions, payload): ActionReturnType => {
+   const {
++    initialAnswers,
+     chatId,
+     threadId,
+     messageListType,
+@@ -931,6 +932,7 @@ addActionHandler('openPollModal', (global, actions, payload): ActionReturnType =
+ 
+   return updateTabState(global, {
+     pollModal: {
++      initialAnswers,
+       chatId,
+       threadId,
+       messageListType,
+diff --git a/src/global/helpers/pollSelection.test.ts b/src/global/helpers/pollSelection.test.ts
+new file mode 100644
+index 0000000..7dabb84
+--- /dev/null
++++ b/src/global/helpers/pollSelection.test.ts
+@@ -0,0 +1,34 @@
++import { describe, expect, test } from 'vitest';
++
++import type { ApiMessage } from '../../api/types';
++
++import { getPollSelection } from './pollSelection';
++
++function item(text: string) {
++  return { content: { text: { text } }, isForwardingAllowed: true } as ApiMessage;
++}
++
++describe('Poll selection', () => {
++  const a = item('  A  B  ');
++  const b = item('Juniper');
++  test('keeps order, folds whitespace and removes duplicates', () => {
++    expect(getPollSelection([a, b, item('a b')], 2)).toEqual(['A B', 'Juniper']);
++    expect(getPollSelection([a, a], 5)).toBeUndefined();
++  });
++  test('checks selection size and app limits', () => {
++    expect(getPollSelection([a], 5)).toBeUndefined();
++    expect(getPollSelection([a, b, a, b, a, b], 6)).toBeUndefined();
++    expect(getPollSelection([a, b], 1)).toBeUndefined();
++    expect(getPollSelection([a, item('a'.repeat(101))], 5)).toBeUndefined();
++    expect(getPollSelection([a, item('a'.repeat(100))], 5)).toHaveLength(2);
++  });
++  test('rejects protected, transient, missing and non-text items', () => {
++    for (const message of [
++      undefined, { ...b, isProtected: true }, { ...b, isForwardingAllowed: false },
++      { ...b, isEphemeral: true as const }, { ...b, isScheduled: true },
++      { ...b, content: { ...b.content, pollId: '7' } }, item(' '),
++    ]) {
++      expect(getPollSelection([a, b, message], 5)).toBeUndefined();
++    }
++  });
++});
+diff --git a/src/global/helpers/pollSelection.ts b/src/global/helpers/pollSelection.ts
+new file mode 100644
+index 0000000..00ff161
+--- /dev/null
++++ b/src/global/helpers/pollSelection.ts
+@@ -0,0 +1,26 @@
++import type { ApiMessage } from '../../api/types';
++
++export const POLL_OPTION_LENGTH = 100;
++
++export function getPollSelection(messages: (ApiMessage | undefined)[], limit: number) {
++  if (messages.length < 2 || messages.length > 5) return undefined;
++
++  const answers: string[] = [];
++  const seen = new Set<string>();
++  for (const message of messages) {
++    if (!message || message.isEphemeral || message.isProtected || message.isScheduled
++      || !message.isForwardingAllowed || message.groupedId || message.content.text?.entities?.length
++      || Object.entries(message.content).some(([key, item]) => key !== 'text' && item !== undefined)) {
++      return undefined;
++    }
++
++    const text = message.content.text?.text.trim().replace(/\s+/g, ' ');
++    if (!text || text.length > POLL_OPTION_LENGTH) return undefined;
++    const key = text.normalize('NFC').toLowerCase();
++    if (seen.has(key)) continue;
++    seen.add(key);
++    answers.push(text);
++  }
++
++  return answers.length >= 2 && answers.length <= limit ? answers : undefined;
++}
+diff --git a/src/global/selectors/pollSelection.ts b/src/global/selectors/pollSelection.ts
+new file mode 100644
+index 0000000..47e2266
+--- /dev/null
++++ b/src/global/selectors/pollSelection.ts
+@@ -0,0 +1,33 @@
++import type { GlobalState } from '../types';
++
++import { getAllowedAttachmentOptions, isChatGroup } from '../helpers/chats';
++import { getPollSelection } from '../helpers/pollSelection';
++import { selectChat, selectChatFullInfo } from './chats';
++import {
++  selectCanForwardMessages, selectCanPostInMessageList, selectChatMessage,
++  selectCurrentMessageList, selectHasProtectedMessage,
++} from './messages';
++import { selectTabState } from './tabs';
++import { selectDraft } from './threads';
++
++export function selectPollSelection(global: GlobalState) {
++  const { selectedMessages, pollModal } = selectTabState(global);
++  const list = selectCurrentMessageList(global);
++  if (!selectedMessages || selectedMessages.reportContext || pollModal || list?.type !== 'thread') return undefined;
++
++  const { messageIds } = selectedMessages;
++  if (messageIds.length < 2 || messageIds.length > 5) return undefined;
++  const { chatId, threadId } = list;
++  const chat = selectChat(global, chatId);
++  if (!chat || !isChatGroup(chat) || chat.isMonoforum
++    || !selectCanPostInMessageList(global, chatId, threadId, list.type)
++    || !getAllowedAttachmentOptions(chat, selectChatFullInfo(global, chatId)).canAttachPolls
++    || selectDraft(global, chatId, threadId)?.replyInfo?.type === 'ephemeral'
++    || selectHasProtectedMessage(global, chatId, messageIds) || !selectCanForwardMessages(global, chatId, messageIds)) {
++    return undefined;
++  }
++
++  const messages = [...messageIds].sort((a, b) => a - b).map((id) => selectChatMessage(global, chatId, id));
++  const initialAnswers = getPollSelection(messages, global.appConfig.pollMaxAnswers);
++  return initialAnswers && { chatId, threadId, messageListType: list.type, initialAnswers };
++}
+diff --git a/src/global/types/actions.ts b/src/global/types/actions.ts
+index a4d6a6b..3620680 100644
+--- a/src/global/types/actions.ts
++++ b/src/global/types/actions.ts
+@@ -3217,6 +3217,7 @@ export interface ActionPayloads {
+     requestedPeerIds: string[];
+   } & WithTabId;
+   openPollModal: {
++    initialAnswers?: string[];
+     chatId: string;
+     threadId?: ThreadId;
+     messageListType: MessageListType;
+diff --git a/src/global/types/tabState.ts b/src/global/types/tabState.ts
+index cd7f4cf..4e04610 100644
+--- a/src/global/types/tabState.ts
++++ b/src/global/types/tabState.ts
+@@ -791,6 +791,7 @@ export type TabState = {
+   };
+ 
+   pollModal?: {
++    initialAnswers?: string[];
+     chatId: string;
+     threadId?: ThreadId;
+     messageListType: MessageListType;
